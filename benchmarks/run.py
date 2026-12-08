@@ -65,7 +65,10 @@ def run_trial(entry, config, obj, method, units, workers, args, metrics):
     if method == "dataplug":
         chunks = workers if args.chunks == "workers" else positive(args.chunks)
         tasks = dataplug_slices(obj, data_format, units, chunks)
-        execute = partial(read_dataplug, data_format=data_format, split=split, checksum=args.checksum)
+        execute = partial(
+            read_dataplug, data_format=data_format, split=split,
+            checksum=args.checksum, trace_sra=args.trace_sra,
+        )
         executor = partial(
             ProcessPoolExecutor,
             mp_context=multiprocessing.get_context("spawn"),
@@ -308,15 +311,21 @@ def main():
     parser.add_argument("--workers", default=DEFAULT_WORKERS)
     parser.add_argument("--repeats", type=positive, default=3)
     parser.add_argument("--chunks", default="256", help="DataPlug chunks, or 'workers'")
-    parser.add_argument("--dump-chunks", default="workers", help="fastq-dump ranges, or 'workers'")
+    parser.add_argument(
+        "--dump-chunks",
+        help="fastq-dump ranges, or 'workers' (default: match --chunks)",
+    )
     parser.add_argument("--method", choices=("all", "dataplug", "fastq-dump"), default="all")
     parser.add_argument("--metadata", choices=("reuse", "require", "force"), default="reuse")
     parser.add_argument("--fastq-dump", default="fastq-dump", help="Executable path")
     parser.add_argument("--checksum", action="store_true")
+    parser.add_argument("--trace-sra", action="store_true", help="Log planned SRA ranges and per-slice spot progress")
     parser.add_argument("--resume", action="store_true", help="Resume from successful trials in the same output directory")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--allow-oversubscribe", action="store_true")
     args = parser.parse_args()
+    if args.dump_chunks is None:
+        args.dump_chunks = args.chunks
     try:
         manifest = load_manifest(args.manifest)
         objects = manifest["objects"]

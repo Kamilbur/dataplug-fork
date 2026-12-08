@@ -5,6 +5,7 @@ import itertools
 import os
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from urllib.parse import quote
 
@@ -118,13 +119,34 @@ def init_dataplug(entry, config):
     _worker_object = cloud_object(entry, config)
 
 
-def read_dataplug(task, data_format, split, checksum):
+def trace_sra_spots(data_slice, groups):
+    start = time.perf_counter()
+    label = f"SRA spots {data_slice.start + 1}–{data_slice.end} pid={os.getpid()}"
+    total = data_slice.end - data_slice.start
+    ranges = [*data_slice.mmaps, *data_slice.preads]
+    planned_bytes = sum(right - left for left, right in ranges)
+    print(f"{label} starting, {len(ranges)} planned ranges, {planned_bytes:,} planned bytes", flush=True)
+    next_report = start + 30
+    for completed, group in enumerate(groups, 1):
+        if completed == 1:
+            print(f"{label} first spot after {time.perf_counter() - start:.1f}s", flush=True)
+        if completed % 4096 == 0:
+            now = time.perf_counter()
+            if now >= next_report:
+                print(f"{label} decoded {completed:,}/{total:,} spots after {now - start:.0f}s", flush=True)
+                next_report = now + 30
+        yield group
+
+
+def read_dataplug(task, data_format, split, checksum, trace_sra=False):
     data_slice, units = task
     data_slice.cloud_object = _worker_object
     if data_format == "fastq.gz":
         lines = (line.encode("utf-8") for line in data_slice.iter_lines())
     else:
         groups = data_slice.lazy_get(split=split) if data_format == "sra" else data_slice.lazy_get(threads=1)
+        if data_format == "sra" and trace_sra:
+            groups = trace_sra_spots(data_slice, groups)
         lines = (line for group in groups for record in group for line in record.encode("utf-8").split(b"\n")[:-1])
     output = consume(lines, checksum)
     if not (data_format == "sra" and split) and output.records != units:
