@@ -1,0 +1,37 @@
+{
+  "s3_config": {
+    "endpoint_url": "https://minio.example.org",
+    "region_name": "us-east-1",
+    "botocore_config_kwargs": {
+      "s3": {"addressing_style": "path"}
+    }
+  },
+  "objects": [
+    {
+      "id": "sample-sra",
+      "comparison_group": "sample",
+      "format": "sra",
+      "uri": "s3://sra-bucket/SRR000001.sra",
+      "metadata_bucket": "sra-bucket.meta",
+      "fastq_dump": {
+        "url": "${SRA_BENCHMARK_HTTP_URL}",
+        "flags": []
+      }
+    },
+    {
+      "id": "sample-fastq-gz",
+      "comparison_group": "sample",
+      "format": "fastq.gz",
+      "uri": "s3://fastq-bucket/sample.fastq.gz",
+      "metadata_bucket": "fastq-bucket.meta"
+    },
+    {
+      "id": "sample-mgb",
+      "comparison_group": "sample",
+      "format": "mgb",
+      "uri": "s3://mgb-bucket/sample.mgb",
+      "metadata_bucket": "mgb-bucket.meta",
+      "preprocess_args": {"map_workers": 1}
+    }
+  ]
+}
