@@ -18,7 +18,7 @@ import time
 
 from workloads import (
     FORMATS, Output, available_units, balanced_ranges, cloud_object, dataplug_slices,
-    init_dataplug, read_dataplug, read_fastq_dump,
+    fastq_dump_url, init_dataplug, read_dataplug, read_fastq_dump,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,9 +72,7 @@ def run_trial(entry, config, obj, method, units, workers, args, metrics):
         )
     else:
         baseline = entry["fastq_dump"]
-        url = os.path.expandvars(baseline["url"])
-        if not url.startswith(("http://", "https://")):
-            raise ValueError("fastq_dump.url must resolve to an HTTP(S) URL")
+        url = fastq_dump_url(entry, config)
         chunks = workers if args.dump_chunks == "workers" else positive(args.dump_chunks)
         tasks = balanced_ranges(units, chunks)
         execute = partial(
@@ -138,7 +136,7 @@ def run(args, manifest, entry, workers):
     baseline = entry.get("fastq_dump")
     if args.method in ("all", "dataplug"):
         methods.append("dataplug")
-    if baseline and args.method in ("all", "fastq-dump"):
+    if baseline is not None and args.method in ("all", "fastq-dump"):
         methods.append("fastq-dump")
     if not methods:
         raise ValueError("Selected object has no fastq-dump baseline")
@@ -179,8 +177,8 @@ def run_trials(stream, common, entry, config, methods, baseline, workers, args):
     else:
         available = None
 
-    totals = {"dataplug": available, "fastq-dump": int(baseline["spots"]) if baseline and "spots" in baseline else available}
-    if baseline and available is not None and totals["fastq-dump"] != available:
+    totals = {"dataplug": available, "fastq-dump": int(baseline["spots"]) if baseline is not None and "spots" in baseline else available}
+    if baseline is not None and available is not None and totals["fastq-dump"] != available:
         raise ValueError("Manifest SRA spot count disagrees with DataPlug metadata")
 
     reference = {}

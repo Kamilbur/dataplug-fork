@@ -13,10 +13,7 @@
       "format": "sra",
       "uri": "s3://sra-bucket/SRR000001.sra",
       "metadata_bucket": "sra-bucket.meta",
-      "fastq_dump": {
-        "url": "${SRA_BENCHMARK_HTTP_URL}",
-        "flags": []
-      }
+      "fastq_dump": {}
     },
     {
       "id": "sample-fastq-gz",

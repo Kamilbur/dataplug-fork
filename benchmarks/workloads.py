@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from urllib.parse import quote
 
 FORMATS = {"sra", "mgb", "fastq.gz"}
 CHECKSUM_MODULUS = 1 << 128
@@ -129,6 +130,20 @@ def read_dataplug(task, data_format, split, checksum):
     if not (data_format == "sra" and split) and output.records != units:
         raise ValueError(f"DataPlug slice returned {output.records} records, expected {units}")
     return output
+
+
+def fastq_dump_url(entry, config):
+    """Use an explicit baseline URL or derive a path-style MinIO object URL."""
+    override = entry["fastq_dump"].get("url")
+    if override:
+        url = os.path.expandvars(override)
+    else:
+        endpoint = config.get("endpoint_url", "").rstrip("/")
+        object_path = entry["uri"].removeprefix("s3://")
+        url = f"{endpoint}/{quote(object_path, safe='/')}"
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("fastq-dump requires an HTTP(S) MinIO endpoint or an explicit fastq_dump.url")
+    return url
 
 
 def read_fastq_dump(bounds, executable, url, flags, checksum):
