@@ -2,9 +2,11 @@
 """Run one manifest object per allocation, with one JSONL result per trial."""
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
+import fcntl
 from functools import partial
+import hashlib
 import json
 import multiprocessing
 import os
@@ -89,9 +91,23 @@ def run_trial(entry, config, obj, method, units, workers, args, metrics):
     metrics["active_workers"] = min(workers, len(tasks))
     output = Output()
     start = time.perf_counter()
+    next_report = start + 30
     with executor(max_workers=metrics["active_workers"]) as pool:
-        for result in pool.map(execute, tasks):
-            output.add(result)
+        pending = {pool.submit(execute, task) for task in tasks}
+        while pending:
+            done, pending = wait(
+                pending, timeout=max(0, next_report - time.perf_counter()), return_when=FIRST_COMPLETED
+            )
+            for future in done:
+                output.add(future.result())
+            now = time.perf_counter()
+            if now >= next_report and pending:
+                print(
+                    f"{entry['id']} {method} workers={workers} repeat={metrics['repeat']} "
+                    f"{len(tasks) - len(pending)}/{len(tasks)} chunks complete after {now - start:.0f}s",
+                    flush=True,
+                )
+                next_report = now + 30
     metrics["scan_seconds"] = time.perf_counter() - start
     metrics["records"] = output.records
     metrics["bases"] = output.bases
@@ -103,19 +119,21 @@ def run_trial(entry, config, obj, method, units, workers, args, metrics):
         raise ValueError(f"Got {output.records} records, expected {expected or 'a nonempty result'}")
 
 
-def prepare(entry, config, args, metrics):
+def prepare(entry, config, metadata, metrics):
     start = time.perf_counter()
     obj = cloud_object(entry, config)
     metrics["size_bytes"] = obj.size
     ready = obj.is_preprocessed()
-    if not ready and args.metadata == "require":
+    if not ready and metadata == "require":
         raise RuntimeError("Preprocessing metadata is missing")
-    metrics["reused_metadata"] = ready and args.metadata != "force"
+    # Slurm can interrupt preprocessing between writing the index and its attributes.
+    force = metadata == "force" or (metadata == "reuse" and ready and obj.attributes is None)
+    metrics["reused_metadata"] = ready and not force
     if not metrics["reused_metadata"]:
         options = dict(entry.get("preprocess_args", {}))
         if entry["format"] == "mgb":
             options.setdefault("map_workers", 1)
-        obj.preprocess(force=args.metadata == "force", extra_args=options)
+        obj.preprocess(force=force, extra_args=options)
     metrics["prepare_seconds"] = time.perf_counter() - start
     import dataplug
 
@@ -124,10 +142,36 @@ def prepare(entry, config, args, metrics):
 
 
 def write_result(stream, common, row):
-    stream.write(json.dumps({**common, **row}) + "\n")
+    stream.write((json.dumps({**common, **row}) + "\n").encode("utf-8"))
     stream.flush()
+    os.fsync(stream.fileno())
     label = row.get("method", row["phase"])
     print(f"{common['id']} {label} workers={row.get('workers', '-')} {row['status']}", flush=True)
+
+
+def read_checkpoint(stream, run_id):
+    """Read durable rows and discard an incomplete final write."""
+    stream.seek(0)
+    rows = []
+    offset = 0
+    for line in stream:
+        if not line.endswith(b"\n"):
+            stream.truncate(offset)
+            break
+        row = json.loads(line)
+        if row.get("run_id") != run_id:
+            raise ValueError("Existing results use a different benchmark configuration or revision. Use a new output directory.")
+        rows.append(row)
+        offset += len(line)
+    return rows
+
+
+def trial_key(row):
+    return row["method"], row["workers"], row["repeat"]
+
+
+def output_signature(row):
+    return row["records"], row["bases"], row["checksum"]
 
 
 def run(args, manifest, entry, workers):
@@ -156,60 +200,93 @@ def run(args, manifest, entry, workers):
         "slurm_array_task_id": os.getenv("SLURM_ARRAY_TASK_ID"),
         "cpu_allocation": args.cpu_allocation,
     }
+    settings = {
+        "entry": {key: value for key, value in entry.items() if key != "s3_config"},
+        "s3_config": {key: value for key, value in config.items() if key not in {"credentials", "role_arn"}},
+        "methods": methods,
+        "workers": workers,
+        "commit": common["git_commit"],
+        "options": {
+            name: getattr(args, name)
+            for name in ("repeats", "chunks", "dump_chunks", "metadata", "fastq_dump", "checksum", "seed", "cpu_allocation")
+        },
+    }
+    common["run_id"] = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    with (args.output_dir / f"{entry['id']}.jsonl").open("x", encoding="utf-8") as stream:
-        return run_trials(stream, common, entry, config, methods, baseline, workers, args)
+    path = args.output_dir / f"{entry['id']}.jsonl"
+    with path.open("a+b" if args.resume else "x+b") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"Another benchmark task is writing to {path}") from error
+        previous = read_checkpoint(stream, common["run_id"])
+        return run_trials(stream, common, entry, config, methods, baseline, workers, args, previous)
 
 
-def run_trials(stream, common, entry, config, methods, baseline, workers, args):
+def run_trials(stream, common, entry, config, methods, baseline, workers, args, previous):
+    completed = {
+        trial_key(row): row for row in previous if row["phase"] == "scan" and row["status"] == "ok"
+    }
+    reference = {row["method"]: output_signature(row) for row in completed.values()}
+    randomizer = random.Random(args.seed)
+    pending = []
+    for repeat in range(1, args.repeats + 1):
+        conditions = [(method, worker_count) for method in methods for worker_count in workers]
+        randomizer.shuffle(conditions)
+        pending.extend((method, count, repeat) for method, count in conditions if (method, count, repeat) not in completed)
+    if args.resume:
+        print(f"{entry['id']} resume: {len(completed)} completed, {len(pending)} pending", flush=True)
+
     obj = None
     failures = 0
-    if "dataplug" in methods or "spots" not in baseline:
+    previous_prepare = next(
+        (row for row in reversed(previous) if row["phase"] == "prepare" and row["status"] == "ok"), None
+    )
+    available = previous_prepare["available_units"] if previous_prepare else None
+    needs_dataplug = any(method == "dataplug" for method, _, _ in pending)
+    needs_spot_count = bool(pending and available is None and baseline is not None and "spots" not in baseline)
+    if needs_dataplug or needs_spot_count:
         row = {"phase": "prepare", "status": "ok"}
         try:
-            obj = prepare(entry, config, args, row)
+            metadata = "require" if previous_prepare and args.metadata == "force" else args.metadata
+            obj = prepare(entry, config, metadata, row)
             row["available_units"] = available_units(obj, entry["format"])
         except Exception as error:
             row.update(status="error", error=str(error))
             failures += 1
         write_result(stream, common, row)
-        available = row.get("available_units")
-    else:
-        available = None
+        available = row.get("available_units", available)
 
-    totals = {"dataplug": available, "fastq-dump": int(baseline["spots"]) if baseline is not None and "spots" in baseline else available}
+    baseline_total = int(baseline["spots"]) if baseline is not None and "spots" in baseline else available
+    totals = {"dataplug": available, "fastq-dump": baseline_total}
     if baseline is not None and available is not None and totals["fastq-dump"] != available:
         raise ValueError("Manifest SRA spot count disagrees with DataPlug metadata")
 
-    reference = {}
-    randomizer = random.Random(args.seed)
-    for repeat in range(1, args.repeats + 1):
-        conditions = [(method, worker_count) for method in methods for worker_count in workers]
-        randomizer.shuffle(conditions)
-        for method, worker_count in conditions:
-            units = totals[method]
-            limit = int(entry.get("limit", units or 0))
-            row = {
-                "phase": "scan",
-                "method": method,
-                "repeat": repeat,
-                "workers": worker_count,
-                "units": limit,
-                "unit": "spot" if entry["format"] == "sra" else "record",
-                "started_utc": datetime.now(timezone.utc).isoformat(),
-                "status": "ok",
-            }
-            try:
-                if units is None or not 1 <= limit <= units:
-                    raise ValueError("Workload length is unavailable or outside the object")
-                run_trial(entry, config, obj, method, limit, worker_count, args, row)
-                signature = row["records"], row["bases"], row["checksum"]
-                if reference.setdefault(method, signature) != signature:
-                    raise ValueError("FASTQ output changed across trials")
-            except Exception as error:
-                row.update(status="error", error=str(error))
-                failures += 1
-            write_result(stream, common, row)
+    for method, worker_count, repeat in pending:
+        units = totals[method]
+        limit = int(entry.get("limit", units or 0))
+        row = {
+            "phase": "scan",
+            "method": method,
+            "repeat": repeat,
+            "workers": worker_count,
+            "units": limit,
+            "unit": "spot" if entry["format"] == "sra" else "record",
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+            "status": "ok",
+        }
+        print(f"{entry['id']} {method} workers={worker_count} repeat={repeat} starting", flush=True)
+        try:
+            if (method == "dataplug" and obj is None) or units is None or not 1 <= limit <= units:
+                raise ValueError("Workload length is unavailable or outside the object")
+            run_trial(entry, config, obj, method, limit, worker_count, args, row)
+            signature = output_signature(row)
+            if reference.setdefault(method, signature) != signature:
+                raise ValueError("FASTQ output changed across trials")
+        except Exception as error:
+            row.update(status="error", error=str(error))
+            failures += 1
+        write_result(stream, common, row)
 
     if len(reference) == 2 and reference["dataplug"] != reference["fastq-dump"]:
         write_result(stream, common, {
@@ -236,6 +313,7 @@ def main():
     parser.add_argument("--metadata", choices=("reuse", "require", "force"), default="reuse")
     parser.add_argument("--fastq-dump", default="fastq-dump", help="Executable path")
     parser.add_argument("--checksum", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Resume from successful trials in the same output directory")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--allow-oversubscribe", action="store_true")
     args = parser.parse_args()

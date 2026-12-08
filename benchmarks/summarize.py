@@ -10,15 +10,32 @@ from statistics import median
 import sys
 
 
+def read_results(path):
+    """Use the latest attempt for each checkpointed trial."""
+    latest = {}
+    legacy = []
+    with path.open("rb") as file:
+        for line in file:
+            if not line.endswith(b"\n"):
+                break
+            row = json.loads(line)
+            if "run_id" not in row:
+                legacy.append(row)
+                continue
+            key = row["run_id"], row["phase"], row.get("method"), row.get("workers"), row.get("repeat")
+            latest[key] = row
+    return legacy + list(latest.values())
+
+
 def summarize(rows):
     scans = defaultdict(list)
     for row in rows:
         if row["phase"] == "scan":
-            key = row["git_commit"], row["id"], row["method"], row["workers"]
+            key = row["git_commit"], row.get("run_id"), row["id"], row["method"], row["workers"]
             scans[key].append(row)
 
     summaries = []
-    for (commit, name, method, workers), trials in sorted(scans.items(), key=lambda item: str(item[0])):
+    for (commit, run_id, name, method, workers), trials in sorted(scans.items(), key=lambda item: str(item[0])):
         valid = [trial for trial in trials if trial["status"] == "ok"]
         exemplar = trials[0]
         signatures = {(trial["records"], trial["bases"], trial["checksum"]) for trial in valid}
@@ -29,6 +46,7 @@ def summarize(rows):
         scan_time = median(elapsed) if elapsed else None
         summaries.append({
             "git_commit": commit,
+            "run_id": run_id,
             "id": name,
             "format": exemplar["format"],
             "comparison_group": exemplar["comparison_group"] or name,
@@ -57,13 +75,13 @@ def summarize(rows):
         if not row["scan_median_seconds"] or row["failed_trials"]:
             continue
         if row["workers"] == 1:
-            one_worker[row["git_commit"], row["id"], row["method"]] = row["scan_median_seconds"]
+            one_worker[row["git_commit"], row["run_id"], row["id"], row["method"]] = row["scan_median_seconds"]
         if row["method"] == "fastq-dump":
             baselines[row["git_commit"], row["comparison_group"], row["workload"], row["workers"]].append(row)
 
     for row in summaries:
         scan_time = row["scan_median_seconds"] if not row["failed_trials"] else None
-        single = one_worker.get((row["git_commit"], row["id"], row["method"]))
+        single = one_worker.get((row["git_commit"], row["run_id"], row["id"], row["method"]))
         row["speedup_vs_one_worker"] = single / scan_time if single and scan_time else None
         row["fastq_dump_over_dataplug"] = None
         row["baseline_signature"] = None
@@ -88,8 +106,7 @@ def main():
     paths = sorted({file for path in args.paths for file in (path.glob("*.jsonl") if path.is_dir() else [path])})
     rows = []
     for path in paths:
-        with path.open(encoding="utf-8") as file:
-            rows.extend(json.loads(line) for line in file)
+        rows.extend(read_results(path))
     report = summarize(rows)
     if not report:
         parser.exit(1, "No scan trials found\n")
