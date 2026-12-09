@@ -1,4 +1,17 @@
-# Resuming a Slurm run
+# Benchmarking SRA with matched chunks
+
+For a matched SRA comparison, use the same spot range and chunk count for both
+methods. By default, `fastq-dump` inherits `--chunks` from DataPlug. With
+`--chunks 8 --workers 1,2,4`, both methods divide the requested spots into eight
+identical ranges (or fewer when there are fewer spots). The worker count controls
+how many ranges run concurrently. Use `--dump-chunks workers` to run a separate
+experiment with one `fastq-dump` range per worker.
+
+Use a new output directory when changing the chunk policy. To resume an older
+run that used one `fastq-dump` range per worker, pass `--dump-chunks workers`
+explicitly and keep its other settings.
+
+## Resuming a Slurm run
 
 Submit the original job with `--resume` or add it when submitting again after a
 timeout. Use the same checkout, manifest, benchmark arguments, CPU allocation,

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -187,6 +188,11 @@ def run(args, manifest, entry, workers):
         methods.append("fastq-dump")
     if not methods:
         raise ValueError("Selected object has no fastq-dump baseline")
+    if "fastq-dump" in methods:
+        if not args.fastq_dump.strip():
+            raise ValueError("--fastq-dump is empty. Set the executable path or omit the option to use PATH.")
+        if shutil.which(args.fastq_dump) is None:
+            raise ValueError(f"fastq-dump executable was not found or is not executable: {args.fastq_dump}")
 
     git = subprocess.run(
         ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
